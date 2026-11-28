@@ -43,8 +43,12 @@ class MainViewController: UIViewController, WKNavigationDelegate, WKUIDelegate {
         UserDefaults.standard.set(slots[0].key, forKey: activeSlotKey)
         inSiteMode = false
         setupNavigationBar()
-        setupWebView()
-        loadServer()
+        // 广告拦截规则编译是异步的：编译完再建 WebView 并加载，确保规则在首次加载前已注入
+        AdBlocker.compileIfNeeded { [weak self] ruleList in
+            guard let self = self else { return }
+            self.setupWebView(with: ruleList)
+            self.loadServer()
+        }
     }
 
     /// 老版本只有一个全局地址键；升级后把它归到对应槽位，避免用户改过的地址丢失
@@ -62,6 +66,7 @@ class MainViewController: UIViewController, WKNavigationDelegate, WKUIDelegate {
 
     override func viewDidLayoutSubviews() {
         super.viewDidLayoutSubviews()
+        guard webView != nil else { return }   // 规则异步编译期间 WebView 可能尚未创建
         let top = statusBarHeight()
         let bottom = view.safeAreaInsets.bottom
         let inset = UIEdgeInsets(top: top, left: 0, bottom: bottom, right: 0)
@@ -99,11 +104,15 @@ class MainViewController: UIViewController, WKNavigationDelegate, WKUIDelegate {
         navigationItem.leftBarButtonItem?.title = inSiteMode ? "回 ERP" : "切换"
     }
 
-    private func setupWebView() {
+    private func setupWebView(with ruleList: WKContentRuleList?) {
         let config = WKWebViewConfiguration()
         config.websiteDataStore = .default()
         config.allowsInlineMediaPlayback = true
         config.mediaTypesRequiringUserActionForPlayback = []
+        // 注入广告拦截规则（对 ERP 与「网站」两个系统都生效）
+        if let ruleList = ruleList {
+            config.userContentController.add(ruleList)
+        }
 
         webView = WKWebView(frame: .zero, configuration: config)
         webView.translatesAutoresizingMaskIntoConstraints = false
