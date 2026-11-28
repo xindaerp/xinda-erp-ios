@@ -26,7 +26,10 @@ enum AdBlocker {
 
     /// 编译规则列表。优先读取已缓存的编译结果；编译失败则降级为不拦截（不影响正常加载）。
     static func compileIfNeeded(completion: @escaping (WKContentRuleList?) -> Void) {
-        let store = WKContentRuleListStore.default()
+        guard let store = WKContentRuleListStore.default() else {
+            DispatchQueue.main.async { completion(nil) }
+            return
+        }
         store.lookUpContentRuleList(forIdentifier: ruleIdentifier) { cached, _ in
             if let cached = cached {
                 DispatchQueue.main.async { completion(cached) }
