@@ -35,9 +35,6 @@ class MainViewController: UIViewController, WKNavigationDelegate, WKUIDelegate {
     /// 当前是否在网站系统。不持久化：每次冷启动强制回 ERP + ECS
     private var inSiteMode = false
 
-    /// 点击通知冷启动时，WebView 要等广告规则编译完才创建，先暂存目标页
-    private var pendingPage: String?
-
     override func viewDidLoad() {
         super.viewDidLoad()
         view.backgroundColor = .systemBackground
@@ -46,45 +43,12 @@ class MainViewController: UIViewController, WKNavigationDelegate, WKUIDelegate {
         UserDefaults.standard.set(slots[0].key, forKey: activeSlotKey)
         inSiteMode = false
         setupNavigationBar()
-        NotificationCenter.default.addObserver(
-            self,
-            selector: #selector(handleOpenPage(_:)),
-            name: ReminderManager.openPageNotification,
-            object: nil
-        )
         // 广告拦截规则编译是异步的：编译完再建 WebView 并加载，确保规则在首次加载前已注入
         AdBlocker.compileIfNeeded { [weak self] ruleList in
             guard let self = self else { return }
             self.setupWebView(with: ruleList)
-            // 若来自点击每日提醒通知，直接落到目标页，不要先加载首页再跳（避免多余导航/-999）
-            if let page = self.pendingPage {
-                self.pendingPage = nil
-                self.openPage(page)
-            } else {
-                self.loadServer()
-            }
+            self.loadServer()
         }
-    }
-
-    /// 点击通知后打开指定 ERP 页面；WebView 尚未创建时先暂存
-    @objc private func handleOpenPage(_ note: Notification) {
-        guard let page = note.userInfo?["page"] as? String else { return }
-        guard webView != nil else {
-            pendingPage = page
-            return
-        }
-        openPage(page)
-    }
-
-    private func openPage(_ key: String) {
-        if inSiteMode {
-            inSiteMode = false
-            updateSystemButton()
-        }
-        webView.customUserAgent = erpUA
-        var base = currentURL().trimmingCharacters(in: .whitespacesAndNewlines)
-        while base.hasSuffix("/") { base.removeLast() }
-        loadString(base + "/page/" + key)
     }
 
     /// 老版本只有一个全局地址键；升级后把它归到对应槽位，避免用户改过的地址丢失
@@ -291,9 +255,6 @@ class MainViewController: UIViewController, WKNavigationDelegate, WKUIDelegate {
         sheet.addAction(UIAlertAction(title: "设置网站地址…", style: .default) { [weak self] _ in
             self?.showSiteURLInput(autoSwitch: false)
         })
-        sheet.addAction(UIAlertAction(title: "每日提醒…", style: .default) { [weak self] _ in
-            self?.showReminderSettings()
-        })
         sheet.addAction(UIAlertAction(title: "取消", style: .cancel))
 
         if let pop = sheet.popoverPresentationController {
@@ -374,98 +335,6 @@ class MainViewController: UIViewController, WKNavigationDelegate, WKUIDelegate {
             updateSystemButton()
         }
         loadServer()
-    }
-
-    // MARK: - 每日提醒（本地通知）
-
-    private func showReminderSettings() {
-        let d = UserDefaults.standard
-        let enabled = ReminderManager.isEnabled
-        let hour = d.integer(forKey: ReminderManager.hourKey)
-        let minute = d.integer(forKey: ReminderManager.minuteKey)
-        let page = d.string(forKey: ReminderManager.pageKey) ?? ReminderManager.defaultPage
-        let timeText = String(format: "%02d:%02d", hour, minute)
-        let message = enabled
-            ? "已开启：每天 \(timeText) 弹出通知栏提醒，点击后打开【\(pageName(page))】"
-            : "当前关闭。选一个时间即可开启（系统通知栏横幅，无需后台权限/推送证书）"
-
-        let sheet = UIAlertController(title: "每日提醒", message: message, preferredStyle: .actionSheet)
-        for h in [6, 7, 8, 9, 20] {
-            let title = String(format: "每天 %02d:00", h)
-            sheet.addAction(UIAlertAction(title: title, style: .default) { [weak self] _ in
-                self?.enableReminder(hour: h, minute: 0)
-            })
-        }
-        sheet.addAction(UIAlertAction(title: "提醒后打开页面…", style: .default) { [weak self] _ in
-            self?.showReminderPagePicker()
-        })
-        if enabled {
-            sheet.addAction(UIAlertAction(title: "关闭每日提醒", style: .destructive) { [weak self] _ in
-                d.set(false, forKey: ReminderManager.enabledKey)
-                ReminderManager.cancel()
-                self?.showMessage("每日提醒已关闭", title: "每日提醒")
-            })
-        }
-        sheet.addAction(UIAlertAction(title: "取消", style: .cancel))
-        if let pop = sheet.popoverPresentationController {
-            pop.barButtonItem = navigationItem.rightBarButtonItems?.last
-        }
-        present(sheet, animated: true)
-    }
-
-    private func enableReminder(hour: Int, minute: Int) {
-        ReminderManager.requestAuthorization { [weak self] granted in
-            guard let self = self else { return }
-            guard granted else {
-                self.showMessage("通知权限未开启，请到「设置 → 通知 → 信达ERP」允许通知后再试", title: "无法开启提醒")
-                return
-            }
-            let d = UserDefaults.standard
-            d.set(true, forKey: ReminderManager.enabledKey)
-            d.set(hour, forKey: ReminderManager.hourKey)
-            d.set(minute, forKey: ReminderManager.minuteKey)
-            ReminderManager.apply()
-            self.showMessage(
-                "已开启：每天 \(String(format: "%02d:%02d", hour, minute)) 提醒，点击通知直接打开【\(self.pageName(d.string(forKey: ReminderManager.pageKey) ?? ReminderManager.defaultPage))】",
-                title: "每日提醒"
-            )
-        }
-    }
-
-    private func showReminderPagePicker() {
-        let sheet = UIAlertController(
-            title: "提醒后打开页面",
-            message: "点击通知时直接跳到该页（沿用已保存的 ERP 地址与登录态）",
-            preferredStyle: .actionSheet
-        )
-        let pages: [(String, String)] = [
-            ("dashboard", "工作台"),
-            ("receive", "入库"),
-            ("inventory", "库存"),
-            ("report", "报表"),
-        ]
-        for (key, name) in pages {
-            sheet.addAction(UIAlertAction(title: name, style: .default) { [weak self] _ in
-                UserDefaults.standard.set(key, forKey: ReminderManager.pageKey)
-                if ReminderManager.isEnabled { ReminderManager.apply() }
-                self?.showMessage("提醒后将打开【\(name)】", title: "每日提醒")
-            })
-        }
-        sheet.addAction(UIAlertAction(title: "取消", style: .cancel))
-        if let pop = sheet.popoverPresentationController {
-            pop.barButtonItem = navigationItem.rightBarButtonItems?.last
-        }
-        present(sheet, animated: true)
-    }
-
-    private func pageName(_ key: String) -> String {
-        switch key {
-        case "dashboard": return "工作台"
-        case "receive": return "入库"
-        case "inventory": return "库存"
-        case "report": return "报表"
-        default: return "工作台"
-        }
     }
 
     // MARK: - 提示
