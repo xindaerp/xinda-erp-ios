@@ -210,10 +210,10 @@ class MainActivity : Activity() {
                 val path = try { Uri.parse(url).path ?: "" } catch (_: Exception) { "" }
                 // 兜底：若因异步跳转落到工作台/首页，拉回报表页
                 if (path == DASHBOARD_PATH || path == "/") {
-                    view.loadUrl(reportURL())
+                    view?.loadUrl(reportURL())
                     return
                 }
-                view.evaluateJavascript(READONLY_JS, null)
+                view?.evaluateJavascript(READONLY_JS, null)
             }
 
             override fun onReceivedError(
