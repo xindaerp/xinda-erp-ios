@@ -28,12 +28,16 @@ import android.widget.TextView
 import android.widget.Toast
 
 /**
- * 信达 ERP Android：纯 ERP 单系统壳（2026-12-18 精简版）。
- * 与旧版相比：
- *  - 移除「切换」按钮与整套 ERP⇄网站 双系统逻辑（不加载网站、不记忆网站地址、无切换密码）
- *  - 移除网页宫格里的「同步」「切换」两个入口（WebView 注入 CSS 隐藏，服务端零改动）
- *  - 保留：冷启动固定 ECS 版、ERP 各服务器槽位地址记忆、刷新/设置、-999 等价过滤、
- *          JS 对话框、target=_blank 本窗打开、返回键回退
+ * 信达 ERP Android「报表只读版」(2026-12-18)。
+ *
+ * 设计目标：打开就只有「报表统计」，可以查看数据，不能修改数据。
+ *  - 冷启动直达 /page/report（默认收发存汇总表），不再落到工作台
+ *  - 导航白名单：只放行报表页 / 登录 / 打印 / 导出 / 静态资源；
+ *    工作台、入库、库存、维护、个人设置等一切可写页面一律拦截
+ *  - 注入 CSS 隐藏底部 Tab 栏与右上角头像（改口令入口）
+ *  - 报表页本身是纯 GET 查询，服务端无任何写操作；服务端代码零改动
+ *  - 保留：服务器地址设置（ECS/云端/自定义）、刷新、-999 等价过滤、
+ *          JS 对话框、打印/导出（只读操作）、返回键回退
  */
 class MainActivity : Activity() {
 
@@ -43,23 +47,38 @@ class MainActivity : Activity() {
         private const val ACTIVE_SLOT_KEY = "xinda_erp_active_slot"
         private const val CUSTOM_URL_KEY = "xinda_erp_url_custom"
 
+        private const val REPORT_PATH = "/page/report"
+        private const val DASHBOARD_PATH = "/page/dashboard"
+
         // Android 的 ERROR_ABORTED(-1) 等价 iOS -999：导航被新请求取消，属正常现象
         private const val ERROR_ABORTED = -1
 
-        // 保留 XindaMobileApp 标记：服务端据此渲染移动版界面（只隐藏宫格入口，不改界面本身）
+        // 保留 XindaMobileApp 标记：服务端据此渲染移动版界面
         private const val ERP_UA =
             "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 " +
             "(KHTML, like Gecko) Version/17.0 Safari/605.1.15 XindaMobileApp/1.0"
 
-        // 隐藏网页宫格里的「同步」(/page/hqbsync) 与「切换」(m-tile-switch / xinda://site)
-        private val HIDE_TILES_JS = """
+        // 只读界面收敛：隐藏底部 Tab（工作台/入库/库存入口）与右上角头像（改口令入口），
+        // 并把内容区底部留白收回；同时对任何跳往非报表页的点击做兜底拦截。
+        private val READONLY_JS = """
             (function(){
               try{
-                var css='a[href="/page/hqbsync"],a[href="xinda://site"],a.m-tile-switch{display:none!important}';
+                var css = '.m-tabbar{display:none!important}'
+                        + '.m-top .m-me{display:none!important}'
+                        + '.m-content{padding-bottom:24px!important}'
+                        + 'a[href="xinda://site"],a.m-tile-switch{display:none!important}';
                 var s=document.createElement('style');
-                s.type='text/css';
-                s.textContent=css;
+                s.type='text/css'; s.textContent=css;
                 (document.head||document.documentElement).appendChild(s);
+                document.addEventListener('click',function(e){
+                  var a=(e.target&&e.target.closest)?e.target.closest('a[href]'):null;
+                  if(!a)return;
+                  var h=a.getAttribute('href')||'';
+                  if(h.indexOf('/page/')===0 && h.indexOf('/page/report')!==0){
+                    e.preventDefault(); e.stopPropagation();
+                  }
+                  if(h.indexOf('xinda://')===0){ e.preventDefault(); e.stopPropagation(); }
+                },true);
               }catch(e){}
             })();
         """.trimIndent()
@@ -91,7 +110,7 @@ class MainActivity : Activity() {
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
         }
 
-        // 顶部条：只保留「刷新 / 设置」（已去掉左侧「切换」）
+        // 顶部条：只保留「刷新 / 设置」（服务器地址设置，不涉及业务数据）
         val bar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.END or Gravity.CENTER_VERTICAL
@@ -158,17 +177,43 @@ class MainActivity : Activity() {
                 return handleUrl(request?.url?.toString())
             }
 
+            /** 导航白名单：只让报表相关的页面通过，其余（含一切可写页面）全部吞掉。 */
             private fun handleUrl(url: String?): Boolean {
                 if (url.isNullOrBlank()) return false
-                val uri = try { Uri.parse(url) } catch (_: Exception) { return false }
-                // 旧的 xinda://site / xinda://erp 入口已废弃：一律吞掉，避免跳到未知协议报错
-                if (uri.scheme?.lowercase() == "xinda") return true
-                return false
+                val uri = try { Uri.parse(url) } catch (_: Exception) { return true }
+                val scheme = (uri.scheme ?: "").lowercase()
+                // xinda:// 是已废弃的旧系统切换入口；tel/mailto 等外部协议一律吞掉
+                if (scheme != "http" && scheme != "https") return true
+                val path = uri.path ?: ""
+
+                // 登录页必须放行，否则未登录时无法进入
+                if (path == "/login") return false
+                // 报表页、打印、导出、静态资源、登录/API 请求：均为只读或必要资源
+                if (path == REPORT_PATH || path.startsWith(REPORT_PATH) ||
+                    path == "/dl/report" || path == "/print/report" ||
+                    path.startsWith("/static/") || path.startsWith("/brand/") ||
+                    path.startsWith("/api/") || path == "/goodbye" ||
+                    path == "/favicon.ico") return false
+
+                // 服务端登录成功后默认落地工作台：这里改道回报表页
+                if (path == "/" || path == DASHBOARD_PATH) {
+                    webView.loadUrl(reportURL())
+                    return true
+                }
+                // 其余 /page/xxx（工作台/入库/库存/维护/个人设置等可写页面）一律拦截
+                return true
             }
 
             override fun onPageFinished(view: WebView?, url: String?) {
                 super.onPageFinished(view, url)
-                view?.evaluateJavascript(HIDE_TILES_JS, null)
+                if (url.isNullOrBlank()) return
+                val path = try { Uri.parse(url).path ?: "" } catch (_: Exception) { "" }
+                // 兜底：若因异步跳转落到工作台/首页，拉回报表页
+                if (path == DASHBOARD_PATH || path == "/") {
+                    view.loadUrl(reportURL())
+                    return
+                }
+                view.evaluateJavascript(READONLY_JS, null)
             }
 
             override fun onReceivedError(
@@ -221,7 +266,7 @@ class MainActivity : Activity() {
                 return true
             }
 
-            // target=_blank 等新窗口：直接在本 WebView 打开，避免空白页
+            // target=_blank 等新窗口（如打印预览）：直接在本 WebView 打开，避免空白页
             override fun onCreateWindow(
                 view: WebView?, isDialog: Boolean, isUserGesture: Boolean,
                 resultMsg: android.os.Message?): Boolean {
@@ -250,9 +295,18 @@ class MainActivity : Activity() {
         }
     }
 
+    /** 服务器根地址 + 报表路径。冷启动与刷新都直达报表，不经过工作台。 */
+    private fun reportURL(): String {
+        var base = currentURL().trim()
+        if (!base.startsWith("http://") && !base.startsWith("https://")) {
+            base = "http://$base"
+        }
+        return base.trimEnd('/') + REPORT_PATH
+    }
+
     private fun loadServer() {
         webView.settings.userAgentString = ERP_UA
-        loadString(currentURL())
+        loadString(reportURL())
     }
 
     private fun loadString(text0: String) {
