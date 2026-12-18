@@ -4,8 +4,6 @@ import android.annotation.SuppressLint
 import android.app.Activity
 import android.app.AlertDialog
 import android.content.Context
-import android.content.DialogInterface
-import android.content.Intent
 import android.graphics.Color
 import android.net.Uri
 import android.os.Build
@@ -25,20 +23,17 @@ import android.webkit.WebView
 import android.webkit.WebViewClient
 import android.widget.ArrayAdapter
 import android.widget.EditText
-import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.TextView
 import android.widget.Toast
 
 /**
- * 信达 ERP Android：一个 App 两个系统（ERP / 网站）。
- * 与 iOS 版 MainViewController 行为对齐：
- *  - 冷启动强制回 ERP + ECS，不记忆上次槽位/系统
- *  - 切到「网站」需密码 666，回 ERP 不设限
- *  - ERP 各服务器槽位地址独立记忆
- *  - 拦截 xinda://site / xinda://erp 自定义协议（网页宫格按钮）
- *  - ERP 用桌面 UA + XindaMobileApp/1.0；网站用手机 UA
- *  - 过滤导航取消错误（-999 等价），不误报"连接失败"
+ * 信达 ERP Android：纯 ERP 单系统壳（2026-12-18 精简版）。
+ * 与旧版相比：
+ *  - 移除「切换」按钮与整套 ERP⇄网站 双系统逻辑（不加载网站、不记忆网站地址、无切换密码）
+ *  - 移除网页宫格里的「同步」「切换」两个入口（WebView 注入 CSS 隐藏，服务端零改动）
+ *  - 保留：冷启动固定 ECS 版、ERP 各服务器槽位地址记忆、刷新/设置、-999 等价过滤、
+ *          JS 对话框、target=_blank 本窗打开、返回键回退
  */
 class MainActivity : Activity() {
 
@@ -47,16 +42,27 @@ class MainActivity : Activity() {
         private const val LEGACY_URL_KEY = "xinda_erp_server_url"
         private const val ACTIVE_SLOT_KEY = "xinda_erp_active_slot"
         private const val CUSTOM_URL_KEY = "xinda_erp_url_custom"
-        private const val SITE_URL_KEY = "xinda_erp_site_url"
-        private const val SWITCH_PASSWORD = "666"
 
-        // WebViewClient.ERROR_ABORTED = -1：导航被新请求取消（等同 iOS -999），非真实错误
+        // Android 的 ERROR_ABORTED(-1) 等价 iOS -999：导航被新请求取消，属正常现象
         private const val ERROR_ABORTED = -1
 
+        // 保留 XindaMobileApp 标记：服务端据此渲染移动版界面（只隐藏宫格入口，不改界面本身）
         private const val ERP_UA =
-            "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Safari/605.1.15 XindaMobileApp/1.0"
-        private const val SITE_UA =
-            "Mozilla/5.0 (Linux; Android 13; Mobile) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Mobile Safari/537.36"
+            "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 " +
+            "(KHTML, like Gecko) Version/17.0 Safari/605.1.15 XindaMobileApp/1.0"
+
+        // 隐藏网页宫格里的「同步」(/page/hqbsync) 与「切换」(m-tile-switch / xinda://site)
+        private val HIDE_TILES_JS = """
+            (function(){
+              try{
+                var css='a[href="/page/hqbsync"],a[href="xinda://site"],a.m-tile-switch{display:none!important}';
+                var s=document.createElement('style');
+                s.type='text/css';
+                s.textContent=css;
+                (document.head||document.documentElement).appendChild(s);
+              }catch(e){}
+            })();
+        """.trimIndent()
     }
 
     private data class ServerSlot(val name: String, val key: String, val fallback: String)
@@ -67,16 +73,10 @@ class MainActivity : Activity() {
     )
 
     private lateinit var webView: WebView
-    private lateinit var btnLeft: TextView
-    private var inSiteMode = false
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         migrateLegacyUrlIfNeeded()
-        // 冷启动强制回 ECS
-        prefs().edit().putString(ACTIVE_SLOT_KEY, slots[0].key).apply()
-        inSiteMode = false
-
         buildUI()
         loadServer()
     }
@@ -89,29 +89,21 @@ class MainActivity : Activity() {
             orientation = LinearLayout.VERTICAL
             layoutParams = ViewGroup.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
-            setBackgroundColor(Color.parseColor("#F2F4F8"))
         }
 
-        // 顶部条：左「切换」+ 右「刷新 / 设置」
+        // 顶部条：只保留「刷新 / 设置」（已去掉左侧「切换」）
         val bar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            setBackgroundColor(Color.parseColor("#1E6BFF"))
+            gravity = Gravity.END or Gravity.CENTER_VERTICAL
+            setBackgroundColor(Color.rgb(30, 103, 255))
             val h = (52 * resources.displayMetrics.density).toInt()
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, h)
-            setPadding(dp(10), 0, dp(6), 0)
+            val p = (12 * resources.displayMetrics.density).toInt()
+            setPadding(p, 0, p, 0)
         }
-
-        btnLeft = navButton("切换").also { bar.addView(it) }
-
-        val spacer = View(this).apply {
-            layoutParams = LinearLayout.LayoutParams(0, 1, 1f)
-        }
-        bar.addView(spacer)
-        bar.addView(navButton("刷新").also { it.setOnClickListener { reloadPage() } })
-        bar.addView(navButton("设置").also { it.setOnClickListener { showSettings() } })
-
+        bar.addView(navButton("刷新") { reloadPage() })
+        bar.addView(navButton("设置") { showSettings() })
         root.addView(bar)
 
         webView = WebView(this).apply {
@@ -121,10 +113,9 @@ class MainActivity : Activity() {
         setupWebView()
         root.addView(webView)
         setContentView(root)
-        updateSystemButton()
     }
 
-    private fun navButton(text: String) = TextView(this).apply {
+    private fun navButton(text: String, onClick: () -> Unit) = TextView(this).apply {
         this.text = text
         setTextColor(Color.WHITE)
         textSize = 16f
@@ -133,11 +124,10 @@ class MainActivity : Activity() {
         val p = (10 * resources.displayMetrics.density).toInt()
         val v = (8 * resources.displayMetrics.density).toInt()
         setPadding(p, v, p, v)
+        setOnClickListener { onClick() }
         layoutParams = LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.MATCH_PARENT)
     }
-
-    private fun dp(n: Int) = (n * resources.displayMetrics.density).toInt()
 
     @SuppressLint("SetJavaScriptEnabled")
     private fun setupWebView() {
@@ -171,19 +161,18 @@ class MainActivity : Activity() {
             private fun handleUrl(url: String?): Boolean {
                 if (url.isNullOrBlank()) return false
                 val uri = try { Uri.parse(url) } catch (_: Exception) { return false }
-                if (uri.scheme?.lowercase() == "xinda") {
-                    when (uri.host?.lowercase() ?: "") {
-                        "site" -> switchToSite()
-                        "erp" -> switchToERP()
-                    }
-                    return true
-                }
+                // 旧的 xinda://site / xinda://erp 入口已废弃：一律吞掉，避免跳到未知协议报错
+                if (uri.scheme?.lowercase() == "xinda") return true
                 return false
+            }
+
+            override fun onPageFinished(view: WebView?, url: String?) {
+                super.onPageFinished(view, url)
+                view?.evaluateJavascript(HIDE_TILES_JS, null)
             }
 
             override fun onReceivedError(
                 view: WebView?, errorCode: Int, description: String?, failingUrl: String?) {
-                // Android 的 ERROR_ABORTED(-1) 对应 iOS -999：导航被新请求取消，属正常现象
                 if (errorCode == ERROR_ABORTED) return
                 showConnectError(description ?: "未知错误")
             }
@@ -244,54 +233,6 @@ class MainActivity : Activity() {
         }
     }
 
-    // ---------------------------------------------------------- 系统切换
-    private fun updateSystemButton() {
-        btnLeft.text = if (inSiteMode) "回 ERP" else "切换"
-    }
-
-    private fun toggleSystem() {
-        if (inSiteMode) switchToERP() else switchToSite()
-    }
-
-    private fun switchToSite() {
-        val input = EditText(this).apply {
-            inputType = InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_VARIATION_PASSWORD
-            gravity = Gravity.CENTER
-            hint = "切换密码"
-        }
-        AlertDialog.Builder(this)
-            .setTitle("系统切换")
-            .setMessage("请输入切换密码")
-            .setView(input)
-            .setNegativeButton("取消", null)
-            .setPositiveButton("确定") { _, _ ->
-                if (input.text.toString() != SWITCH_PASSWORD) {
-                    messageDialog("密码错误，无法切换", "切换已取消")
-                } else {
-                    performSiteSwitch()
-                }
-            }
-            .show()
-    }
-
-    private fun performSiteSwitch() {
-        val saved = prefs().getString(SITE_URL_KEY, "").orEmpty()
-        if (saved.trim().isEmpty()) {
-            showSiteUrlInput(autoSwitch = true)
-            return
-        }
-        inSiteMode = true
-        updateSystemButton()
-        webView.settings.userAgentString = SITE_UA
-        loadString(saved)
-    }
-
-    private fun switchToERP() {
-        inSiteMode = false
-        updateSystemButton()
-        loadServer()
-    }
-
     // ------------------------------------------------------------ 地址加载
     private fun activeSlot(): ServerSlot? {
         val active = prefs().getString(ACTIVE_SLOT_KEY, slots[0].key)
@@ -327,39 +268,22 @@ class MainActivity : Activity() {
         webView.loadUrl(text)
     }
 
-    private fun reloadPage() {
-        if (inSiteMode) {
-            webView.settings.userAgentString = SITE_UA
-            webView.reload()
-        } else {
-            loadServer()
-        }
-    }
+    private fun reloadPage() = loadServer()
 
     // ---------------------------------------------------------------- 设置
     private fun showSettings() {
-        val sys = if (inSiteMode) "网站" else "ERP【${activeSlotName()}】"
-        val cur = if (inSiteMode) {
-            prefs().getString(SITE_URL_KEY, "").orEmpty()
-        } else {
-            currentURL()
-        }
+        val cur = currentURL()
         val labels = mutableListOf<String>().apply {
-            add("系统切换（ERP ⇄ 网站）")
             slots.forEach { add("ERP - ${it.name}") }
             add("自定义 ERP 地址…")
-            add("设置网站地址…")
-            add("取消")
         }
         AlertDialog.Builder(this)
-            .setTitle("系统设置")
-            .setMessage("当前系统：$sys\n$cur")
+            .setTitle("服务器设置")
+            .setMessage("当前：ERP【${activeSlotName()}】\n$cur")
             .setAdapter(ArrayAdapter(this, android.R.layout.simple_list_item_1, labels)) { _, i ->
                 when {
-                    i == 0 -> toggleSystem()
-                    i in 1..slots.size -> selectSlot(slots[i - 1])
-                    i == slots.size + 1 -> showCustomURLInput()
-                    i == slots.size + 2 -> showSiteUrlInput(autoSwitch = false)
+                    i in slots.indices -> selectSlot(slots[i])
+                    i == slots.size -> showCustomURLInput()
                 }
             }
             .setNegativeButton("取消", null)
@@ -368,10 +292,6 @@ class MainActivity : Activity() {
 
     private fun selectSlot(slot: ServerSlot) {
         prefs().edit().putString(ACTIVE_SLOT_KEY, slot.key).apply()
-        if (inSiteMode) {
-            inSiteMode = false
-            updateSystemButton()
-        }
         loadServer()
     }
 
@@ -382,33 +302,12 @@ class MainActivity : Activity() {
         }
         AlertDialog.Builder(this)
             .setTitle("自定义 ERP 地址")
-            .setMessage("保存后将归入【${activeSlotName()}】，切走再切回仍用这个地址")
+            .setMessage("保存后将归入【${activeSlotName()}】")
             .setView(input)
             .setNegativeButton("取消", null)
             .setPositiveButton("保存并连接") { _, _ ->
                 val text = input.text.toString()
                 if (text.trim().isNotEmpty()) saveCurrentSlotURL(text)
-            }
-            .show()
-    }
-
-    private fun showSiteUrlInput(autoSwitch: Boolean) {
-        val input = EditText(this).apply {
-            setText(prefs().getString(SITE_URL_KEY, "").orEmpty())
-            hint = "https://example.com"
-            inputType = InputType.TYPE_TEXT_VARIATION_URI
-        }
-        AlertDialog.Builder(this)
-            .setTitle("网站地址")
-            .setMessage(if (autoSwitch) "首次使用，请输入你收藏的网站地址"
-                        else "输入你收藏的网站地址；保存后点顶部「切换」进入")
-            .setView(input)
-            .setNegativeButton("取消", null)
-            .setPositiveButton(if (autoSwitch) "保存并切换" else "保存") { _, _ ->
-                val text = input.text.toString()
-                if (text.trim().isEmpty()) return@setPositiveButton
-                prefs().edit().putString(SITE_URL_KEY, text).apply()
-                if (autoSwitch) performSiteSwitch()
             }
             .show()
     }
@@ -419,10 +318,6 @@ class MainActivity : Activity() {
             prefs().edit().putString(slot.key, url).apply()
         } else {
             prefs().edit().putString(CUSTOM_URL_KEY, url).apply()
-        }
-        if (inSiteMode) {
-            inSiteMode = false
-            updateSystemButton()
         }
         loadServer()
     }
